@@ -1,8 +1,8 @@
 #!/usr/bin/env python
 """%(prog)s - run a command when a file is changed
 
-Usage: %(prog)s [-vr1s] FILE COMMAND...
-       %(prog)s [-vr1s] FILE [FILE ...] -c COMMAND
+Usage: %(prog)s [OPTIONS] FILE COMMAND...
+       %(prog)s [OPTIONS] FILE [FILE ...] -c COMMAND
 
 FILE can be a directory. Use %%f to pass the filename to the command.
 
@@ -13,6 +13,10 @@ Options:
 -1 Don't re-run command if files changed while command was running
 -s Run command immediately at start
 -q Run command quietly
+-k Kill the running command before restarting it
+-d DELAY Debounce: wait DELAY seconds before running (default: 0)
+-p PATTERN Only react to files matching PATTERN (glob, e.g. *.py).
+           Can be specified multiple times.
 
 Environment variables:
 - WHEN_CHANGED_EVENT: reflects the current event type that occurs.
@@ -29,7 +33,9 @@ from __future__ import print_function
 import sys
 import os
 import re
+import fnmatch
 import time
+import threading
 from datetime import datetime
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
@@ -44,11 +50,11 @@ class WhenChanged(FileSystemEventHandler):
     # files to exclude from being watched
     exclude = re.compile(r'|'.join(r'(.+/)?'+ a for a in [
         # Vim swap files
-        r'\..*\.sw[px]*$',
+        r'\..*\.sw[a-z]$',
         # file creation test file 4913
         r'4913$',
         # backup files
-        r'.~$',
+        r'\.~$',
         # git directories
         r'\.git/?',
         # __pycache__ directories
@@ -56,7 +62,8 @@ class WhenChanged(FileSystemEventHandler):
         ]))
 
     def __init__(self, files, command, recursive=False, run_once=False,
-                 run_at_start=False, verbose_mode=0, quiet_mode=False):
+                 run_at_start=False, verbose_mode=0, quiet_mode=False,
+                 kill_mode=False, debounce_delay=0, patterns=None):
         self.files = files
         paths = {}
         for f in files:
@@ -70,6 +77,13 @@ class WhenChanged(FileSystemEventHandler):
         self.verbose_mode = verbose_mode
         self.quiet_mode = quiet_mode
         self.process_env = os.environ.copy()
+        self._recently_created = {}
+        self.kill_mode = kill_mode
+        self.debounce_delay = debounce_delay
+        self.patterns = patterns or []
+        self._current_process = None
+        self._debounce_timer = None
+        self._lock = threading.Lock()
 
         self.observer = Observer(timeout=0.1)
 
@@ -85,8 +99,9 @@ class WhenChanged(FileSystemEventHandler):
 
     def run_command(self, thefile):
         if self.run_once:
-            if os.path.exists(thefile) and os.path.getmtime(thefile) < self.last_run:
+            if os.path.exists(thefile) and os.path.getmtime(thefile) <= self.last_run:
                 return
+        self.last_run = time.time()
         new_command = []
         for item in self.command:
             new_command.append(item.replace('%f', thefile))
@@ -102,11 +117,30 @@ class WhenChanged(FileSystemEventHandler):
             print('==> ' + print_message + ' <==')
         self.set_envvar('file', thefile)
         stdout = open(os.devnull, 'wb') if self.quiet_mode else None
-        subprocess.call(new_command, shell=(len(new_command) == 1), env=self.process_env, stdout=stdout)
-        self.last_run = time.time()
+        if self.kill_mode and self._current_process is not None:
+            self._current_process.terminate()
+            try:
+                self._current_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self._current_process.kill()
+        self._current_process = subprocess.Popen(
+            new_command, shell=(len(new_command) == 1),
+            env=self.process_env, stdout=stdout)
+        self._current_process.wait()
+
+    def matches_patterns(self, path):
+        """Return True if path matches any of the watched patterns, or if no
+        patterns are defined (watch everything)."""
+        if not self.patterns:
+            return True
+        name = os.path.basename(path)
+        return any(fnmatch.fnmatch(name, p) for p in self.patterns)
 
     def is_interested(self, path):
         if self.exclude.match(path):
+            return False
+
+        if not self.matches_patterns(path):
             return False
 
         if path in self.paths:
@@ -126,19 +160,32 @@ class WhenChanged(FileSystemEventHandler):
 
     def on_change(self, path):
         if self.is_interested(path):
-            self.run_command(path)
+            if self.debounce_delay > 0:
+                with self._lock:
+                    if self._debounce_timer is not None:
+                        self._debounce_timer.cancel()
+                    self._debounce_timer = threading.Timer(
+                        self.debounce_delay, self.run_command, args=[path])
+                    self._debounce_timer.start()
+            else:
+                self.run_command(path)
 
     def on_created(self, event):
-        if self.observer.__class__.__name__ == 'InotifyObserver':
-            # inotify also generates modified events for created files
-            return
-
         if not event.is_directory:
             self.set_envvar('event', 'file_created')
+            self._recently_created[event.src_path] = time.time()
             self.on_change(event.src_path)
 
     def on_modified(self, event):
         if not event.is_directory:
+            now = time.time()
+            self._recently_created = {
+                p: t for p, t in self._recently_created.items()
+                if now - t < 1.0
+            }
+            if event.src_path in self._recently_created:
+                del self._recently_created[event.src_path]
+                return
             self.set_envvar('event', 'file_modified')
             self.on_change(event.src_path)
 
@@ -191,6 +238,9 @@ def main():
     run_once = False
     run_at_start = False
     quiet_mode = False
+    kill_mode = False
+    debounce_delay = 0
+    patterns = []
 
     while args and args[0][0] == '-':
         flag = args.pop(0)
@@ -211,6 +261,18 @@ def main():
             args = []
         elif flag == '-q':
             quiet_mode = True
+        elif flag == '-k':
+            kill_mode = True
+        elif flag == '-d':
+            if args:
+                try:
+                    debounce_delay = float(args.pop(0))
+                except ValueError:
+                    print('Error: -d requires a numeric delay in seconds')
+                    exit(1)
+        elif flag == '-p':
+            if args:
+                patterns.append(args.pop(0))
         else:
             break
 
@@ -239,7 +301,8 @@ def main():
             print("When '%s' changes, run '%s'" % (files[0], print_command))
 
     wc = WhenChanged(files, command, recursive, run_once, run_at_start,
-                     verbose_mode, quiet_mode)
+                     verbose_mode, quiet_mode, kill_mode, debounce_delay,
+                     patterns)
 
     try:
         wc.run()
